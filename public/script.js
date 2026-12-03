@@ -8,7 +8,6 @@ const universeIds = [
   "7364907416",
   "8894368318",
   "8837249061",
-  "7335244026",
   "7559569212",
 ];
 
@@ -170,11 +169,13 @@ function stat(className, value, label) {
 function createRow(game, index) {
   const row = el('li', 'game');
   const link = el('a');
+  link.dataset.tilt = '';
   link.href = game.url;
   link.target = '_blank';
   link.rel = 'noopener noreferrer';
 
   const thumb = el('span', 'game-thumb');
+  thumb.dataset.tiltTarget = '';
   if (game.image) {
     const img = el('img');
     img.src = game.image;
@@ -205,13 +206,336 @@ function createRow(game, index) {
   return row;
 }
 
+const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+const finePointer = window.matchMedia('(hover: hover) and (pointer: fine)');
+const numbers = document.getElementById('numbers');
+let numbersSeen = false;
+let pendingTotals = null;
+
+function countTo(node, to) {
+  const from = Number(node.dataset.value) || 0;
+  node.dataset.value = to;
+
+  if (reduceMotion.matches || from === to) {
+    node.textContent = fullFormat.format(to);
+    return;
+  }
+
+  const duration = from === 0 ? 1400 : 600;
+  const start = performance.now();
+
+  function frame(now) {
+    const t = Math.min((now - start) / duration, 1);
+    const eased = 1 - Math.pow(1 - t, 3);
+    node.textContent = fullFormat.format(Math.round(from + (to - from) * eased));
+    if (t < 1 && Number(node.dataset.value) === to) requestAnimationFrame(frame);
+  }
+
+  requestAnimationFrame(frame);
+}
+
+function showTotals(totals) {
+  countTo(document.getElementById('statVisits'), totals.visits);
+  countTo(document.getElementById('statFavorites'), totals.favorites);
+  countTo(document.getElementById('statPlaying'), totals.playing);
+}
+
+if (numbers) {
+  new IntersectionObserver((entries, observer) => {
+    if (!entries.some(entry => entry.isIntersecting)) return;
+    numbersSeen = true;
+    observer.disconnect();
+    if (pendingTotals) showTotals(pendingTotals);
+  }, { threshold: 0.35 }).observe(numbers);
+}
+
 function renderTotals(games) {
   const sum = (key) => games.reduce((total, g) => total + g[key], 0);
 
-  document.getElementById('statVisits').textContent = compactFormat.format(sum('visits'));
-  document.getElementById('statFavorites').textContent = compactFormat.format(sum('favorites'));
-  document.getElementById('statPlaying').textContent = fullFormat.format(sum('playing'));
+  pendingTotals = { visits: sum('visits'), favorites: sum('favorites'), playing: sum('playing') };
   document.getElementById('statGames').textContent = games.length;
+  if (numbersSeen) showTotals(pendingTotals);
+}
+
+function renderFan(games) {
+  const fan = document.getElementById('numberFan');
+  if (!fan) return;
+  const images = games.filter(g => g.image).slice(0, 3).map(g => {
+    const img = el('img');
+    img.src = g.image;
+    img.alt = '';
+    img.width = 320;
+    img.height = 180;
+    img.decoding = 'async';
+    return img;
+  });
+  fan.replaceChildren(...images);
+}
+
+let tilted = null;
+
+function resetTilt(node) {
+  if (!node) return;
+  node.style.removeProperty('--rx');
+  node.style.removeProperty('--ry');
+}
+
+document.addEventListener('pointermove', (e) => {
+  if (!finePointer.matches || reduceMotion.matches) return;
+  const host = e.target.closest?.('[data-tilt]');
+  const target = host ? host.querySelector('[data-tilt-target]') || host : null;
+
+  if (target !== tilted) {
+    resetTilt(tilted);
+    tilted = target;
+  }
+  if (!host) return;
+
+  const rect = host.getBoundingClientRect();
+  const x = (e.clientX - rect.left) / rect.width - 0.5;
+  const y = (e.clientY - rect.top) / rect.height - 0.5;
+  target.style.setProperty('--rx', `${(-y * 10).toFixed(2)}deg`);
+  target.style.setProperty('--ry', `${(x * 12).toFixed(2)}deg`);
+}, { passive: true });
+
+document.documentElement.addEventListener('mouseleave', () => {
+  resetTilt(tilted);
+  tilted = null;
+});
+
+const flow = document.getElementById('flow');
+const flowTrack = document.getElementById('flowTrack');
+const FLOW_COPIES = 3;
+let flowGames = [];
+let flowItems = [];
+let flowIndex = -1;
+let flowTarget = null;
+let flowQueued = false;
+let flowDrag = null;
+let flowDragged = false;
+let flowSettle = 0;
+
+function setFlowIndex(index) {
+  if (index === flowIndex) return;
+  flowIndex = index;
+  const n = flowGames.length;
+  const real = index % n;
+  const game = flowGames[real];
+
+  flowItems.forEach((item, i) => item.setAttribute('aria-current', String(i === index)));
+  document.getElementById('flowCount').textContent = `${real + 1} of ${n}`;
+  document.getElementById('flowName').textContent = game.name;
+  document.getElementById('flowStudio').textContent = game.creator || '';
+  document.getElementById('flowVisits').textContent = fullFormat.format(game.visits);
+  document.getElementById('flowFavorites').textContent = fullFormat.format(game.favorites);
+  document.getElementById('flowPlaying').textContent = fullFormat.format(game.playing);
+}
+
+function updateFlow() {
+  flowQueued = false;
+  const center = flowTrack.scrollLeft + flowTrack.clientWidth / 2;
+  const flat = reduceMotion.matches;
+  let best = 0;
+  let bestDistance = Infinity;
+
+  flowItems.forEach((item, i) => {
+    const width = item.offsetWidth;
+    const d = (item.offsetLeft + width / 2 - center) / width;
+    if (Math.abs(d) < bestDistance) {
+      bestDistance = Math.abs(d);
+      best = i;
+    }
+    if (Math.abs(d) > 4) return;
+    const c = Math.max(-2.5, Math.min(2.5, d));
+    const a = Math.min(Math.abs(c), 2);
+    const card = item.firstElementChild;
+    card.style.transform = flat
+      ? `scale(${(1 - a * 0.1).toFixed(3)})`
+      : `perspective(1100px) translateX(${(-c * 4).toFixed(1)}%) rotateY(${(Math.max(-1, Math.min(1, c)) * 40).toFixed(1)}deg) scale(${(1 - a * 0.24).toFixed(3)})`;
+    card.style.opacity = (1 - Math.min(Math.abs(c), 2.5) * 0.3).toFixed(2);
+    item.style.zIndex = String(20 - Math.round(Math.abs(c) * 4));
+  });
+
+  if (best === flowTarget) flowTarget = null;
+  setFlowIndex(best);
+}
+
+function queueFlow() {
+  if (flowQueued) return;
+  flowQueued = true;
+  requestAnimationFrame(updateFlow);
+}
+
+function flowOffset(index) {
+  const item = flowItems[index];
+  return item.offsetLeft + item.offsetWidth / 2 - flowTrack.clientWidth / 2;
+}
+
+function flowTo(index, instant = false) {
+  flowTarget = Math.max(0, Math.min(flowItems.length - 1, index));
+  flowTrack.scrollTo({
+    left: flowOffset(flowTarget),
+    behavior: instant || reduceMotion.matches ? 'auto' : 'smooth'
+  });
+}
+
+function flowStep(delta) {
+  const next = (flowTarget ?? flowIndex) + delta;
+  flowTo(next);
+  return Math.max(0, Math.min(flowItems.length - 1, next));
+}
+
+function flowRecenter() {
+  if (flowDrag) return;
+  flowTarget = null;
+  updateFlow();
+  const n = flowGames.length;
+  if (flowIndex >= n && flowIndex < n * 2) return;
+  const shift = flowIndex < n ? n : -n;
+  const focused = flowItems.indexOf(document.activeElement);
+  flowTrack.scrollLeft += flowOffset(flowIndex + shift) - flowOffset(flowIndex);
+  updateFlow();
+  if (focused !== -1) flowItems[focused + shift]?.focus({ preventScroll: true });
+}
+
+function flowScrolled() {
+  queueFlow();
+  clearTimeout(flowSettle);
+  flowSettle = setTimeout(flowRecenter, 160);
+}
+
+function renderFlow(games) {
+  if (!flow || !games.length) return;
+  const n = games.length;
+  flowGames = games;
+  flowItems = [];
+
+  for (let copy = 0; copy < FLOW_COPIES; copy++) {
+    games.forEach((game) => {
+      const i = flowItems.length;
+      const item = el('a', 'flow-item');
+      item.href = game.url;
+      item.target = '_blank';
+      item.rel = 'noopener noreferrer';
+      item.setAttribute('aria-label', game.name);
+      if (copy !== 1) {
+        item.tabIndex = -1;
+        item.setAttribute('aria-hidden', 'true');
+      }
+      const card = el('span', 'flow-card');
+      if (game.image) {
+        const img = el('img');
+        img.src = game.image;
+        img.alt = '';
+        img.width = 768;
+        img.height = 432;
+        img.draggable = false;
+        img.decoding = 'async';
+        card.append(img);
+      }
+      item.append(card);
+      item.addEventListener('click', (e) => {
+        if (flowDragged || i !== flowIndex) {
+          e.preventDefault();
+          if (!flowDragged) flowTo(i);
+        }
+      });
+      item.addEventListener('focus', () => {
+        if (i !== flowIndex && i !== flowTarget) flowTo(i);
+      });
+      flowItems.push(item);
+    });
+  }
+
+  flowTrack.replaceChildren(...flowItems);
+  flow.hidden = false;
+  flowTrack.scrollLeft = flowOffset(n);
+  updateFlow();
+
+  flowTrack.addEventListener('scroll', flowScrolled, { passive: true });
+  window.addEventListener('resize', () => {
+    flowTrack.scrollLeft = flowOffset(flowIndex);
+    queueFlow();
+  });
+  document.getElementById('flowPrev').addEventListener('click', () => flowStep(-1));
+  document.getElementById('flowNext').addEventListener('click', () => flowStep(1));
+  flowTrack.addEventListener('keydown', (e) => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    flowItems[flowStep(e.key === 'ArrowRight' ? 1 : -1)].focus({ preventScroll: true });
+  });
+
+  flowTrack.addEventListener('pointerdown', (e) => {
+    flowTarget = null;
+    if (e.pointerType !== 'mouse' || e.button !== 0) return;
+    flowDrag = { x: e.clientX, left: flowTrack.scrollLeft };
+    flowDragged = false;
+  });
+  window.addEventListener('pointermove', (e) => {
+    if (!flowDrag) return;
+    const dx = e.clientX - flowDrag.x;
+    if (!flowDragged && Math.abs(dx) > 5) {
+      flowDragged = true;
+      flowTrack.classList.add('is-dragging');
+    }
+    if (flowDragged) flowTrack.scrollLeft = flowDrag.left - dx;
+  });
+  window.addEventListener('pointerup', () => {
+    if (!flowDrag) return;
+    flowDrag = null;
+    if (!flowDragged) return;
+    flowTrack.classList.remove('is-dragging');
+    updateFlow();
+    flowTo(flowIndex);
+    setTimeout(() => { flowDragged = false; }, 0);
+  });
+}
+
+function initTitle(title) {
+  const text = title.textContent.trim();
+  const words = text.split(/\s+/).map(word => el('span', 'title-word', word));
+  title.replaceChildren();
+  words.forEach((w, i) => {
+    if (i) title.append(' ');
+    title.append(w);
+  });
+
+  const lines = [];
+  let lineTop = null;
+  words.forEach(w => {
+    if (w.offsetTop !== lineTop) {
+      lineTop = w.offsetTop;
+      lines.push([]);
+    }
+    lines[lines.length - 1].push(w.textContent);
+  });
+
+  title.setAttribute('aria-label', text);
+  title.replaceChildren(...lines.map((group, i) => {
+    const line = el('span', 'title-line');
+    line.setAttribute('aria-hidden', 'true');
+    const inner = el('span', null, group.join(' '));
+    inner.style.setProperty('--n', i);
+    line.append(inner);
+    return line;
+  }));
+
+  const last = title.lastElementChild.firstElementChild;
+  last.addEventListener('animationend', () => {
+    title.textContent = text;
+    title.removeAttribute('aria-label');
+  }, { once: true });
+  title.classList.add('is-ready');
+}
+
+const introTitle = document.querySelector('.intro-title');
+if (introTitle) {
+  if (reduceMotion.matches) {
+    introTitle.classList.add('is-ready');
+  } else {
+    const fontsReady = document.fonts ? document.fonts.load('700 1em Archivo').then(() => document.fonts.ready) : Promise.resolve();
+    fontsReady.catch(() => {}).then(() => initTitle(introTitle));
+  }
 }
 
 function renderWorkError() {
@@ -224,15 +548,8 @@ function renderWorkError() {
   workGrid.replaceChildren(empty);
 }
 
-async function initWork() {
-  const data = await fetchGames();
-
-  if (data.length === 0) {
-    renderWorkError();
-    return;
-  }
-
-  const games = data
+function toGames(data) {
+  return data
     .map(g => ({
       name: cleanName(g.name),
       creator: g.creator,
@@ -243,9 +560,28 @@ async function initWork() {
       url: `https://www.roblox.com/games/${g.rootPlaceId || g.universeId}`
     }))
     .sort((a, b) => b.visits - a.visits);
+}
 
+async function refreshTotals() {
+  if (document.hidden) return;
+  const data = await fetchGames(0);
+  if (data.length) renderTotals(toGames(data));
+}
+
+async function initWork() {
+  const data = await fetchGames();
+
+  if (data.length === 0) {
+    renderWorkError();
+    return;
+  }
+
+  const games = toGames(data);
   renderTotals(games);
+  renderFan(games);
+  renderFlow(games);
   workGrid.replaceChildren(...games.map(createRow));
+  setInterval(refreshTotals, 60000);
 }
 
 async function fetchRobloxUser(id) {
